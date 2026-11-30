@@ -34,7 +34,7 @@ make FREESWITCH_DIR="/opt/freeswitch"
 Also, this program will try to use `go` tool from your PATH, but you can change this by passing `GO_BINARY=/path/to/your/go` to `make`:
 
 ```bash
-make GO_BINARY="/host/home/iuri/.local/opt/go-1.17.2.linux-amd64/bin/go"
+make GO_BINARY="/path/to/go"
 ```
 
 ## Install
@@ -124,3 +124,47 @@ To rename `mod_hello_world` to e.g. `mod_foo`:
 
 Renaming the `hello` API command itself is independent of renaming the module — see
 [The `hello` API command](#the-hello-api-command) above.
+
+## Known Quirks & Limitations
+
+Because this module is compiled with standard Go (`-buildmode=c-shared`) and loaded into FreeSWITCH via `dlopen()`, it inherits several runtime and cgo constraints:
+
+1. **No `unload` / `reload` (`SWITCH_STATUS_NOUNLOAD`):**
+   Go shared libraries cannot be safely unloaded via `dlclose()` because the Go runtime spawns background threads (`sysmon`, GC, scheduler) and maintains global state without a teardown routine ([golang/go#11100](https://github.com/golang/go/issues/11100)). To prevent crashes, `_ModuleLoad` and `_ModuleShutdown` return `SWITCH_STATUS_NOUNLOAD`. In FreeSWITCH ([`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c)), this increments `module->perm`, so `unload` / `reload` are rejected and **FreeSWITCH must be restarted** to load an updated `.so`.
+2. **`Module.Shutdown()` is not invoked when `NOUNLOAD` is active:**
+   Because `module->perm` is non-zero when `_ModuleLoad` returns `SWITCH_STATUS_NOUNLOAD`, FreeSWITCH's [`switch_loadable_module_shutdown()`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c) skips `do_shutdown()` for the module even when the server exits. Do not rely on `Module.Shutdown()` for critical cleanup while `SWITCH_STATUS_NOUNLOAD` is returned.
+3. **POSIX Signal Handler Interaction:**
+   Before loading modules, FreeSWITCH configures process-wide signals in [`switch.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch.c) and [`switch_core.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_core.c) (e.g. `SIG_IGN` for `SIGINT`/`SIGPIPE`/`SIGALRM`, and custom handlers for `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGILL`, `SIGBUS`). When `dlopen()` initializes the Go runtime, Go installs its own handlers (such as `SIGURG` for asynchronous goroutine preemption, `SIGSEGV`, `SIGPIPE`, etc.) and forwards signals arriving on non-Go threads back to FreeSWITCH's pre-existing handlers. Per Go's [Non-Go programs that call Go code](https://pkg.go.dev/os/signal#hdr-Non_Go_programs_that_call_Go_code) rules:
+   - Do **not** call `os/signal.Notify` for FreeSWITCH-owned signals (`SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGINT`, `SIGPIPE`), or Go will intercept them instead of forwarding them (breaking `SIGTERM` shutdown, `SIGHUP` log rotation, or `SIGPIPE` `SIG_IGN`).
+   - Do **not** modify signal masks (`pthread_sigmask`) of Go-managed threads from C.
+   - Note that Go's `SIGURG` preemption can interrupt non-`SA_RESTART` Linux syscalls (such as `epoll_wait` or `nanosleep`) with `EINTR` if C code does not retry on `EINTR`.
+4. **CGo Pointer & Handle Lifetime Rules:**
+   Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers), C code must never retain Go pointers after a call returns, and Go code must not retain C pointers past their host lifetime. `Stream` (`*C.switch_stream_handle_t`) is only valid synchronously during `ApiHandler` — never capture it in a background goroutine. If you need C to hold a reference to Go state, use [`runtime/cgo.Handle`](https://pkg.go.dev/runtime/cgo#Handle).
+5. **Zero-C-Allocation Strings (`unsafe.StringData`, Go ≥ 1.20):**
+   `Stream.Write` and `Log.Notice` pass NUL-terminated Go string backing pointers directly via [`unsafe.StringData`](https://pkg.go.dev/unsafe#StringData) instead of `C.CString` + `C.free`. This requires Go ≥ 1.20 (as set in `go.mod`) and is only safe because `_stream_write_function` and `_log_on_channel` consume the `char *` synchronously without retaining it.
+
+### 6. CGo Call Overhead, Binary Size, and Workload Boundaries
+
+Building with [`-buildmode=c-shared`](https://pkg.go.dev/cmd/go#hdr-Build_modes) embeds the full Go runtime (~2.6 MB+ for this sample) and every C ↔ Go boundary crossing incurs [cgo](https://pkg.go.dev/cmd/cgo) stack-switching and scheduler synchronization overhead.
+
+* **Good fit for Go (control plane & low-frequency calls):**
+  * `fs_cli` / HTTP / management API commands (`SWITCH_ADD_API`)
+  * Call setup / routing decisions, database or external REST/gRPC lookups, authentication, and billing/CDR webhooks
+  * Periodic background tasks, metrics exporters, or event consumers that do not block FreeSWITCH media threads
+* **Avoid in Go via CGo (real-time media / high-frequency hot paths):**
+  * **Media taps / media bugs (`switch_core_media_bug_add`)** invoked synchronously on every 20 ms RTP/audio frame (50 calls/sec per active channel)
+  * Audio mixing, transcoding, DTMF DSP, or any per-packet RTP processing where Go GC pauses or scheduler latency can delay FreeSWITCH media threads and cause jitter or choppy audio
+* **Recommended pattern for media taps & audio streaming:**
+  * Keep the `switch_core_media_bug_add` callback in **C** (zero CGo in the 20 ms hot path), copy audio into a C ring buffer or batch larger chunks (e.g. 100–200 ms), and have a background Go goroutine drain the buffer asynchronously — or stream frames from C over a Unix socket / WebSocket / gRPC to an external Go service (which also avoids all `-buildmode=c-shared` lifecycle quirks).
+
+## Note on TinyGo (Trade-offs & When It Would Make Sense)
+
+This repository targets **standard Go** rather than [TinyGo](https://tinygo.org/). While TinyGo produces much smaller binaries (~15–200 KB vs. ~2.6 MB+), avoids Go's `SIGURG` signal handlers, and has lower cgo call overhead, **standard Go is usually the better choice for FreeSWITCH control-plane modules**:
+
+* **Why standard Go fits better here:**
+  * **Concurrent C → Go calls:** Standard Go supports concurrent calls from multiple FreeSWITCH threads safely; TinyGo's default GC is not thread-safe and requires serializing all `//export` entry points behind a `pthread_mutex_t`.
+  * **Stdlib & ecosystem:** Typical control-plane tasks (HTTP/gRPC clients, TLS, JSON, database drivers) rely on `net/http`, `reflect`, and third-party packages that have fuller support in standard Go ([TinyGo Go Language Support](https://tinygo.org/docs/reference/lang-support/)).
+  * **Native `-buildmode=c-shared`:** TinyGo focuses `-buildmode=c-shared` on WebAssembly/WASI, with native `.so`/`.dll` support still limited ([tinygo-org/tinygo#254](https://github.com/tinygo-org/tinygo/issues/254), [tinygo-org/tinygo#4808](https://github.com/tinygo-org/tinygo/issues/4808)), requiring a manual `.o` + `objcopy` (`main` symbol rename) + `gcc -shared` pipeline plus manual runtime initialization on `dlopen()`.
+  * **Still no `dlclose()`:** Neither standard Go nor TinyGo supports safe `unload`/`reload` (`SWITCH_STATUS_NOUNLOAD` is still required).
+* **When TinyGo could be preferable:**
+  * Minimal `.so` footprint on embedded/constrained targets, avoiding standard Go's runtime signal handlers, or low-allocation/single-mutex modules with minimal stdlib dependencies.
