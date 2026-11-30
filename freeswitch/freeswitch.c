@@ -92,5 +92,29 @@ switch_core_session_t *_session_locate(const char *uuid)
 
 void _session_unlock(switch_core_session_t *session)
 {
-    switch_core_session_rwunlock(session);
+    if (session != NULL) {
+        switch_core_session_rwunlock(session);
+    }
+}
+
+const char *_session_get_uuid(switch_core_session_t *session)
+{
+    if (session == NULL) {
+        return NULL;
+    }
+    return switch_core_session_get_uuid(session);
+}
+
+const char *_session_get_variable(switch_core_session_t *session, const char *name)
+{
+    switch_channel_t *channel;
+
+    if (session == NULL || name == NULL) {
+        return NULL;
+    }
+    channel = switch_core_session_get_channel(session);
+    if (channel == NULL) {
+        return NULL;
+    }
+    return switch_channel_get_variable(channel, name);
 }

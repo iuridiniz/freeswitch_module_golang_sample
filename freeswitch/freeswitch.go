@@ -1,19 +1,5 @@
-// Package freeswitch contains all the FreeSWITCH↔Go plumbing (cgo, //export entry points,
-// C shims) required to build this sample as a FreeSWITCH module. It is the only
-// package in this project that uses cgo.
-//
-// Interaction with FreeSWITCH:
-//   - The package uses cgo to interface with FreeSWITCH's C API.
-//   - Exported C functions (_ModuleLoad, _ModuleRuntime, _ModuleShutdown, _ModuleApiHandler)
-//     serve as entry points for FreeSWITCH to call into Go, via freeswitch.c.
-//   - Register() registers the module lifecycle implementation (Load/Runtime/Shutdown).
-//   - RegisterAPI() binds named FreeSWITCH API commands (registered in freeswitch.c via
-//     SWITCH_ADD_API) to Go handlers.
-//   - Stream, Session, and Log provide safe Go wrappers over FreeSWITCH's C APIs.
-//
-// Consumers (package main) implement the Module interface and call Register() / RegisterAPI()
-// from an init() function; Go guarantees all package init() functions run at dlopen time,
-// before FreeSWITCH calls any exported entry point.
+//go:build cgo
+
 package freeswitch
 
 /*
@@ -21,69 +7,138 @@ package freeswitch
 */
 import "C"
 import (
+	"errors"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
-// Stream wraps a FreeSWITCH stream handle used to write output back to fs_cli
+// cStream wraps a FreeSWITCH stream handle used to write output back to fs_cli
 // or the API caller. It is only valid synchronously during an ApiFunc call.
-type Stream struct {
+type cStream struct {
 	c *C.switch_stream_handle_t
 }
 
-// Write sends a formatted message to the FreeSWITCH stream.
-//
-// Uses zero-C-allocation strings: appends a NUL terminator on the Go side and passes
-// a pointer to the Go string's backing array to C, avoiding malloc/free round trips.
-// This is safe because _stream_write_function formats the string synchronously into
-// the stream's buffer (does not retain the pointer after the call returns); cgo
-// ensures the Go string is kept alive and unmoved for the duration of the C call.
-func (s Stream) Write(format string, a ...interface{}) {
+// Write implements io.Writer by forwarding bytes to the FreeSWITCH stream.
+func (s cStream) Write(p []byte) (int, error) {
+	if s.c == nil {
+		return 0, errors.New("freeswitch: nil stream")
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.writeString(string(p))
+	return len(p), nil
+}
+
+// Writef formats and sends a message to the FreeSWITCH stream.
+func (s cStream) Writef(format string, a ...any) {
 	if s.c == nil {
 		return
 	}
-	msg := fmt.Sprintf(format, a...) + "\x00"
-	C._stream_write_function(s.c, (*C.char)(unsafe.Pointer(unsafe.StringData(msg))))
+	s.writeString(fmt.Sprintf(format, a...))
+}
+
+// writeString passes a NUL-terminated Go string backing pointer directly to C
+// (zero-C-allocation). Safe because _stream_write_function copies the text
+// synchronously into the stream buffer without retaining the pointer, and cgo
+// pins the Go string for the duration of the C call.
+func (s cStream) writeString(msg string) {
+	msgNull := msg + "\x00"
+	C._stream_write_function(s.c, (*C.char)(unsafe.Pointer(unsafe.StringData(msgNull))))
 }
 
 // Session wraps a FreeSWITCH core session pointer.
 //
 // When obtained via LocateSession, it holds a read lock that MUST be released
-// via Unlock() exactly once (typically via defer). When received as a parameter
-// in an ApiFunc handler, the session is borrowed from FreeSWITCH's caller and
-// must not be unlocked by the handler (Unlock is a safe no-op for borrowed/zero Sessions).
+// via Unlock() (typically via defer). When received as a parameter in an ApiFunc
+// handler, the session is borrowed from FreeSWITCH's caller and must not be
+// unlocked by the handler (Unlock is a safe no-op for borrowed/nil Sessions).
 type Session struct {
+	mu    sync.RWMutex
 	c     *C.switch_core_session_t
 	owned bool
 }
 
-// LocateSession finds a session by channel UUID. It returns ok=false (and a
-// zero-value Session) if no session matches the uuid.
-func LocateSession(uuid string) (Session, bool) {
+// LocateSession finds a session by channel UUID. It returns ok=false (and nil)
+// if no session matches the uuid.
+func LocateSession(uuid string) (*Session, bool) {
+	if uuid == "" {
+		return nil, false
+	}
 	uuidNull := uuid + "\x00"
 	c := C._session_locate((*C.char)(unsafe.Pointer(unsafe.StringData(uuidNull))))
 	if c == nil {
-		return Session{}, false
+		return nil, false
 	}
-	return Session{c: c, owned: true}, true
+	return &Session{c: c, owned: true}, true
 }
 
-// Unlock releases the read lock taken by LocateSession. It is a no-op for
-// zero-value or borrowed Sessions (such as the one passed to ApiFunc handlers).
-func (s Session) Unlock() {
-	if s.c != nil && s.owned {
+// IsValid reports whether the session is non-nil and holds a valid underlying
+// FreeSWITCH session pointer (i.e. has not been unlocked).
+func (s *Session) IsValid() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.c != nil
+}
+
+// Unlock releases the read lock taken by LocateSession. It is nil-safe,
+// idempotent across repeated calls, and a no-op for borrowed or zero-value Sessions.
+func (s *Session) Unlock() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.owned && s.c != nil {
 		C._session_unlock(s.c)
+		s.c = nil
+		s.owned = false
 	}
 }
 
-// Logger writes log lines through FreeSWITCH's logging system, attributing each
-// message to the Go caller's file, function, and line number.
-type Logger struct{}
+// UUID returns the channel UUID of the session, or "" if s is nil or unlocked.
+func (s *Session) UUID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.c == nil {
+		return ""
+	}
+	uuid := C._session_get_uuid(s.c)
+	if uuid == nil {
+		return ""
+	}
+	return C.GoString(uuid)
+}
 
-// Log is the package-level FreeSWITCH logger.
-var Log = Logger{}
+// GetVariable looks up a channel variable by name on the session's channel.
+// Uses zero-C-allocation for name. Returns ("", false) if s is nil, unlocked,
+// name is empty, or the variable is unset.
+func (s *Session) GetVariable(name string) (string, bool) {
+	if s == nil || name == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.c == nil {
+		return "", false
+	}
+	nameNull := name + "\x00"
+	val := C._session_get_variable(s.c, (*C.char)(unsafe.Pointer(unsafe.StringData(nameNull))))
+	if val == nil {
+		return "", false
+	}
+	return C.GoString(val), true
+}
 
 // callerInfo returns the file, function name, and line number of the caller,
 // skip frames up the stack (skip=1 targets callerInfo's direct caller).
@@ -98,22 +153,34 @@ func callerInfo(skip int) (file, fn string, line int) {
 	return file, fn, line
 }
 
-// logAt formats msg and hands it to _log_on_channel at the given FreeSWITCH severity
-// level, attributing the log line to the real Go caller (skip frames up the stack).
-//
-// Uses zero-C-allocation strings: appends a NUL terminator and passes pointers
-// to Go string backing arrays to C, avoiding malloc/free round trips. This is safe
-// because _log_on_channel formats the message synchronously (does not retain the
-// pointers after the call returns); cgo ensures each string is kept alive and
-// unmoved for the duration of the C call.
-func logAt(level C.switch_log_level_t, skip int, format string, a ...interface{}) {
+func toCSwitchLogLevel(level logLevel) C.switch_log_level_t {
+	switch level {
+	case logDebug:
+		return C.SWITCH_LOG_DEBUG
+	case logInfo:
+		return C.SWITCH_LOG_INFO
+	case logNotice:
+		return C.SWITCH_LOG_NOTICE
+	case logWarning:
+		return C.SWITCH_LOG_WARNING
+	case logError:
+		return C.SWITCH_LOG_ERROR
+	default:
+		return C.SWITCH_LOG_INFO
+	}
+}
+
+// logOutput formats msg and hands it to _log_on_channel at the given FreeSWITCH
+// severity level, attributing the log line to the real Go caller (skip frames up
+// the stack). Uses zero-C-allocation strings via unsafe.StringData.
+func logOutput(level logLevel, skip int, format string, a ...any) {
 	msg := fmt.Sprintf(format, a...) + "\x00"
 	file, fn, line := callerInfo(skip)
 	fileNull := file + "\x00"
 	fnNull := fn + "\x00"
 
 	C._log_on_channel(
-		level,
+		toCSwitchLogLevel(level),
 		(*C.char)(unsafe.Pointer(unsafe.StringData(fileNull))),
 		(*C.char)(unsafe.Pointer(unsafe.StringData(fnNull))),
 		C.int(line),
@@ -121,81 +188,25 @@ func logAt(level C.switch_log_level_t, skip int, format string, a ...interface{}
 	)
 }
 
-// skipToPublicCaller skips: callerInfo (0), logAt (1), Logger method (2) -> caller (3).
-const skipToPublicCaller = 3
-
-// Debug logs messages with the DEBUG severity level.
-func (Logger) Debug(format string, a ...interface{}) {
-	logAt(C.SWITCH_LOG_DEBUG, skipToPublicCaller, format, a...)
-}
-
-// Info logs messages with the INFO severity level.
-func (Logger) Info(format string, a ...interface{}) {
-	logAt(C.SWITCH_LOG_INFO, skipToPublicCaller, format, a...)
-}
-
-// Notice logs messages with the NOTICE severity level.
-func (Logger) Notice(format string, a ...interface{}) {
-	logAt(C.SWITCH_LOG_NOTICE, skipToPublicCaller, format, a...)
-}
-
-// Warning logs messages with the WARNING severity level.
-func (Logger) Warning(format string, a ...interface{}) {
-	logAt(C.SWITCH_LOG_WARNING, skipToPublicCaller, format, a...)
-}
-
-// Error logs messages with the ERROR severity level.
-func (Logger) Error(format string, a ...interface{}) {
-	logAt(C.SWITCH_LOG_ERROR, skipToPublicCaller, format, a...)
-}
-
-// Module is the lifecycle interface a consumer (package main) implements and
-// registers with Register().
-type Module interface {
-	// Load is called by FreeSWITCH when the module is loaded.
-	Load()
-	// Runtime is called after the module has been loaded and is ready to run.
-	Runtime()
-	// Shutdown is called by FreeSWITCH when the module is being unloaded.
-	// Note: because _ModuleLoad returns SWITCH_STATUS_NOUNLOAD (marking the module
-	// permanent in FreeSWITCH via module->perm), FreeSWITCH skips calling Shutdown()
-	// both on `unload` and during server shutdown.
-	Shutdown()
-}
-
-// ApiFunc is the handler signature for FreeSWITCH API commands registered via RegisterAPI.
-type ApiFunc func(cmd string, session Session, stream Stream)
-
-// module holds the Module implementation registered by package main.
-var module Module
-
-// apiHandlers maps FreeSWITCH API command names to Go handlers registered via RegisterAPI.
-var apiHandlers = map[string]ApiFunc{}
-
-// Register associates a Module implementation with the glue code. It must be called
-// from an init() function in package main so that it runs before FreeSWITCH invokes
-// any of the exported entry points below.
-func Register(m Module) {
-	module = m
-}
-
-// RegisterAPI associates a named FreeSWITCH API command (registered via SWITCH_ADD_API
-// in freeswitch.c) with a Go handler. Must be called from init().
-func RegisterAPI(name string, fn ApiFunc) {
-	if fn != nil {
-		apiHandlers[name] = fn
-	}
-}
-
 // _ModuleLoad is called by FreeSWITCH when the module is loaded.
 // Due to a Go limitation (https://github.com/golang/go/issues/11100), Go shared
-// libraries cannot be safely unloaded via dlclose(), so this always returns
+// libraries cannot be safely unloaded via dlclose(), so on success this returns
 // SWITCH_STATUS_NOUNLOAD to prevent FreeSWITCH from attempting to unload the module.
 //
 //export _ModuleLoad
-func _ModuleLoad(_ *C.switch_loadable_module_interface_t) C.switch_status_t {
-	if module != nil {
-		module.Load()
+func _ModuleLoad(_ *C.switch_loadable_module_interface_t) (status C.switch_status_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			Log.Error("panic in Module.Load: %v\n%s", r, debug.Stack())
+			status = C.SWITCH_STATUS_GENERR
+		}
+	}()
+
+	if m := getModule(); m != nil {
+		if err := m.Load(); err != nil {
+			Log.Error("Module.Load failed: %v\n", err)
+			return C.SWITCH_STATUS_GENERR
+		}
 	}
 	return C.SWITCH_STATUS_NOUNLOAD
 }
@@ -204,9 +215,16 @@ func _ModuleLoad(_ *C.switch_loadable_module_interface_t) C.switch_status_t {
 // Returning SWITCH_STATUS_TERM tells FreeSWITCH the runtime thread has finished.
 //
 //export _ModuleRuntime
-func _ModuleRuntime() C.switch_status_t {
-	if module != nil {
-		module.Runtime()
+func _ModuleRuntime() (status C.switch_status_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			Log.Error("panic in Module.Runtime: %v\n%s", r, debug.Stack())
+			status = C.SWITCH_STATUS_TERM
+		}
+	}()
+
+	if m := getModule(); m != nil {
+		m.Runtime()
 	}
 	return C.SWITCH_STATUS_TERM
 }
@@ -216,9 +234,16 @@ func _ModuleRuntime() C.switch_status_t {
 // returns SWITCH_STATUS_NOUNLOAD as defense-in-depth alongside _ModuleLoad.
 //
 //export _ModuleShutdown
-func _ModuleShutdown() C.switch_status_t {
-	if module != nil {
-		module.Shutdown()
+func _ModuleShutdown() (status C.switch_status_t) {
+	defer func() {
+		if r := recover(); r != nil {
+			Log.Error("panic in Module.Shutdown: %v\n%s", r, debug.Stack())
+			status = C.SWITCH_STATUS_NOUNLOAD
+		}
+	}()
+
+	if m := getModule(); m != nil {
+		m.Shutdown()
 	}
 	return C.SWITCH_STATUS_NOUNLOAD
 }
@@ -227,17 +252,29 @@ func _ModuleShutdown() C.switch_status_t {
 // "hello_log", "hello_session") to the Go handler registered with RegisterAPI.
 //
 //export _ModuleApiHandler
-func _ModuleApiHandler(cName *C.cchar_t, cCmd *C.cchar_t, cSession *C.switch_core_session_t, cStream *C.switch_stream_handle_t) C.switch_status_t {
+func _ModuleApiHandler(cName *C.cchar_t, cCmd *C.cchar_t, cSession *C.switch_core_session_t, cStreamHandle *C.switch_stream_handle_t) (status C.switch_status_t) {
+	stream := cStream{c: cStreamHandle}
+	defer func() {
+		if r := recover(); r != nil {
+			Log.Error("panic in API handler: %v\n%s", r, debug.Stack())
+			stream.Writef("-ERR internal error\n")
+			status = C.SWITCH_STATUS_FALSE
+		}
+	}()
+
 	name := C.GoString(cName)
-	fn, ok := apiHandlers[name]
+	fn, ok := lookupAPI(name)
 	if !ok {
 		Log.Warning("no Go handler registered for API command %q\n", name)
+		stream.Writef("-ERR no Go handler registered for %q\n", name)
 		return C.SWITCH_STATUS_FALSE
 	}
 
 	cmd := strings.TrimSpace(C.GoString(cCmd))
-	stream := Stream{c: cStream}
-	session := Session{c: cSession}
+	var session *Session
+	if cSession != nil {
+		session = &Session{c: cSession}
+	}
 	fn(cmd, session, stream)
 
 	return C.SWITCH_STATUS_SUCCESS

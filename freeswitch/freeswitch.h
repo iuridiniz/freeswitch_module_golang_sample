@@ -16,4 +16,9 @@ void _stream_write_function(switch_stream_handle_t *stream, const char *msg);
 switch_core_session_t *_session_locate(const char *uuid);
 void _session_unlock(switch_core_session_t *session);
 
+/* Nil-safe shims for session inspection (switch_channel_get_variable is a
+ * macro in switch_channel.h, and null checks in C avoid extra cgo calls). */
+const char *_session_get_uuid(switch_core_session_t *session);
+const char *_session_get_variable(switch_core_session_t *session, const char *name);
+
 #endif
