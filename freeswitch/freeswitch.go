@@ -40,6 +40,9 @@ type Stream struct {
 // For comparison, the old idiom (C.CString + defer C.free) allocated on the C heap
 // and performed cleanup after each call — only needed if C code retained the pointer.
 func (s Stream) Write(format string, a ...interface{}) {
+	if s.c_stream == nil {
+		return
+	}
 	msg := fmt.Sprintf(format, a...) + "\x00"
 	C._stream_write_function(s.c_stream, (*C.char)(unsafe.Pointer(unsafe.StringData(msg))))
 }
@@ -98,9 +101,13 @@ type Module interface {
 	// Runtime is called after the module has been loaded and is ready to run.
 	Runtime()
 	// Shutdown is called by FreeSWITCH when the module is being unloaded.
+	// Note: because _ModuleLoad returns SWITCH_STATUS_NOUNLOAD (marking the module
+	// permanent in FreeSWITCH via module->perm), FreeSWITCH skips calling Shutdown()
+	// both on `unload` and during server shutdown.
 	Shutdown()
 	// ApiHandler is called by FreeSWITCH when an API command registered by this
-	// module is executed.
+	// module is executed. The Stream and Session handles are only valid for the
+	// duration of the synchronous call and must not be retained across goroutines.
 	ApiHandler(cmd string, session Session, stream Stream)
 }
 
@@ -145,15 +152,15 @@ func _ModuleRuntime() C.switch_status_t {
 }
 
 // _ModuleShutdown is called by FreeSWITCH when the module is being unloaded.
-// This function should be used to clean up any resources used by the module.
-// It should return SWITCH_STATUS_SUCCESS.
+// Because Go shared libraries cannot be safely unloaded via dlclose(), this
+// returns SWITCH_STATUS_NOUNLOAD as defense-in-depth alongside _ModuleLoad.
 //
 //export _ModuleShutdown
 func _ModuleShutdown() C.switch_status_t {
 	if module != nil {
 		module.Shutdown()
 	}
-	return C.SWITCH_STATUS_SUCCESS
+	return C.SWITCH_STATUS_NOUNLOAD
 }
 
 // _ModuleApiHandler is called by FreeSWITCH when an API command registered by this module is executed.

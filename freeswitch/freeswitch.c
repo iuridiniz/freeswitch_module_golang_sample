@@ -21,13 +21,19 @@ SWITCH_MODULE_DEFINITION(mod_hello_world, _wrap_load, _wrap_shutdown, _wrap_runt
 SWITCH_MODULE_LOAD_FUNCTION(_wrap_load)
 {
     switch_api_interface_t *api_interface;
+    switch_status_t status;
 
     *module_interface = switch_loadable_module_create_module_interface(pool, modname);
+
+    status = (_ModuleLoad)(*module_interface);
+    if (status != SWITCH_STATUS_SUCCESS && status != SWITCH_STATUS_NOUNLOAD) {
+        return status;
+    }
 
     /* TODO: implement a way to call this from go */
     SWITCH_ADD_API(api_interface, "hello", "Hello API", (_ModuleApiHandler), "hello syntax");
 
-    return (_ModuleLoad)(*module_interface);
+    return status;
 }
 
 SWITCH_MODULE_SHUTDOWN_FUNCTION(_wrap_shutdown)
@@ -49,5 +55,7 @@ void _log_on_channel(switch_log_level_t level, const char *file, const char *fun
 /* Calling C function pointers is currently not supported by cgo */
 void _stream_write_function(switch_stream_handle_t *stream, char *msg)
 {
-    stream->write_function(stream, "%s", msg);
+    if (stream != NULL && stream->write_function != NULL) {
+        stream->write_function(stream, "%s", msg);
+    }
 }
