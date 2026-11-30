@@ -9,7 +9,7 @@
 typedef const char cchar_t;
 
 void _log_on_channel(switch_log_level_t level, const char *file, const char *func, int line, const char *msg);
-void _stream_write_function(switch_stream_handle_t *stream, const char *msg);
+switch_status_t _stream_write_function(switch_stream_handle_t *stream, const char *msg);
 
 /* switch_core_session_locate is a macro (it splices in __FILE__/__LINE__),
  * so cgo cannot call it directly; these shims wrap locate/unlock from C. */

@@ -23,6 +23,8 @@ type cStream struct {
 }
 
 // Write implements io.Writer by forwarding bytes to the FreeSWITCH stream.
+// Output is text-oriented (formatted via C "%s"), so embedded NUL bytes (0x00)
+// truncate the written string.
 func (s cStream) Write(p []byte) (int, error) {
 	if s.c == nil {
 		return 0, errors.New("freeswitch: nil stream")
@@ -30,7 +32,9 @@ func (s cStream) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	s.writeString(string(p))
+	if err := s.writeString(string(p)); err != nil {
+		return 0, err
+	}
 	return len(p), nil
 }
 
@@ -39,16 +43,20 @@ func (s cStream) Writef(format string, a ...any) {
 	if s.c == nil {
 		return
 	}
-	s.writeString(fmt.Sprintf(format, a...))
+	_ = s.writeString(fmt.Sprintf(format, a...))
 }
 
 // writeString passes a NUL-terminated Go string backing pointer directly to C
 // (zero-C-allocation). Safe because _stream_write_function copies the text
 // synchronously into the stream buffer without retaining the pointer, and cgo
 // pins the Go string for the duration of the C call.
-func (s cStream) writeString(msg string) {
+func (s cStream) writeString(msg string) error {
 	msgNull := msg + "\x00"
-	C._stream_write_function(s.c, (*C.char)(unsafe.Pointer(unsafe.StringData(msgNull))))
+	status := C._stream_write_function(s.c, (*C.char)(unsafe.Pointer(unsafe.StringData(msgNull))))
+	if status != C.SWITCH_STATUS_SUCCESS {
+		return fmt.Errorf("freeswitch: stream write failed (status %d)", status)
+	}
+	return nil
 }
 
 // Session wraps a FreeSWITCH core session pointer.

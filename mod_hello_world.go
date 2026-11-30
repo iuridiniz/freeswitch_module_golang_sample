@@ -9,7 +9,11 @@
 // handlers here and update the module/API definitions as described in README.md.
 package main
 
-import "example.com/freeswitch_mod_hello_world/freeswitch"
+import (
+	"fmt"
+
+	"example.com/freeswitch_mod_hello_world/freeswitch"
+)
 
 // helloModule implements freeswitch.Module for this sample's lifecycle hooks.
 type helloModule struct{}
@@ -62,7 +66,8 @@ func helloLogHandler(cmd string, _ *freeswitch.Session, stream freeswitch.Stream
 	freeswitch.Log.Notice("notice: %s\n", cmd)
 	freeswitch.Log.Warning("warning: %s\n", cmd)
 	freeswitch.Log.Error("error: %s\n", cmd)
-	stream.Writef("+OK logged %q at all levels\n", cmd)
+	// freeswitch.Stream satisfies io.Writer, so standard helpers like fmt.Fprintf work directly.
+	fmt.Fprintf(stream, "+OK logged %q at all levels\n", cmd)
 }
 
 // helloSessionHandler inspects either the borrowed session (when invoked without

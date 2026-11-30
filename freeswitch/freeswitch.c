@@ -48,7 +48,10 @@ SWITCH_MODULE_LOAD_FUNCTION(_wrap_load)
 
     status = _ModuleLoad(*module_interface);
     if (status != SWITCH_STATUS_SUCCESS && status != SWITCH_STATUS_NOUNLOAD) {
-        return status;
+        /* Returning an error to FreeSWITCH triggers dlclose(), which is unsafe for
+         * Go -buildmode=c-shared libraries (golang/go#11100). Skip registering APIs
+         * and stay loaded with SWITCH_STATUS_NOUNLOAD instead of crashing FreeSWITCH. */
+        return SWITCH_STATUS_NOUNLOAD;
     }
 
     SWITCH_ADD_API(api_interface, "hello", "Hello API", _ApiHello, "<message>");
@@ -75,11 +78,12 @@ void _log_on_channel(switch_log_level_t level, const char *file, const char *fun
 }
 
 /* Calling C function pointers stored in structs is not supported by cgo. */
-void _stream_write_function(switch_stream_handle_t *stream, const char *msg)
+switch_status_t _stream_write_function(switch_stream_handle_t *stream, const char *msg)
 {
-    if (stream != NULL && stream->write_function != NULL) {
-        stream->write_function(stream, "%s", msg);
+    if (stream == NULL || stream->write_function == NULL) {
+        return SWITCH_STATUS_FALSE;
     }
+    return stream->write_function(stream, "%s", msg);
 }
 
 /* switch_core_session_locate is a macro (__FILE__/__SWITCH_FUNC__/__LINE__);

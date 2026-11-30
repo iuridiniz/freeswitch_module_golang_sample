@@ -12,6 +12,35 @@ func expectPanic(t *testing.T, fn func()) {
 	fn()
 }
 
+type stubModule struct{}
+
+func (stubModule) Load() error { return nil }
+func (stubModule) Runtime()    {}
+func (stubModule) Shutdown()   {}
+
+func TestRegister(t *testing.T) {
+	registryMu.RLock()
+	orig := module
+	registryMu.RUnlock()
+
+	t.Cleanup(func() {
+		registryMu.Lock()
+		module = orig
+		registryMu.Unlock()
+	})
+
+	want := stubModule{}
+	Register(want)
+	if got := getModule(); got != want {
+		t.Fatalf("getModule() = %v, want %v", got, want)
+	}
+
+	Register(nil)
+	if got := getModule(); got != nil {
+		t.Fatalf("getModule() after Register(nil) = %v, want nil", got)
+	}
+}
+
 func TestRegisterAPI(t *testing.T) {
 	noop := func(_ string, _ *Session, _ Stream) {}
 
@@ -74,6 +103,12 @@ func TestSessionNilAndZeroSafety(t *testing.T) {
 	zeroSess := &Session{}
 	if zeroSess.IsValid() {
 		t.Fatal("zero Session.IsValid() = true, want false")
+	}
+	if got := zeroSess.UUID(); got != "" {
+		t.Fatalf("zero Session.UUID() = %q, want empty", got)
+	}
+	if v, ok := zeroSess.GetVariable("caller_id_number"); ok || v != "" {
+		t.Fatalf("zero Session.GetVariable() = (%q, %v), want (\"\", false)", v, ok)
 	}
 	zeroSess.Unlock()
 	zeroSess.Unlock()

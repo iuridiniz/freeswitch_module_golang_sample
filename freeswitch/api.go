@@ -17,7 +17,9 @@ import (
 // registers with Register().
 type Module interface {
 	// Load is called by FreeSWITCH when the module is loaded. Returning a non-nil
-	// error aborts loading (SWITCH_STATUS_GENERR).
+	// error (or panicking) logs the error, skips API registration, and returns
+	// SWITCH_STATUS_NOUNLOAD so FreeSWITCH does not call dlclose() on the Go
+	// c-shared library.
 	Load() error
 	// Runtime is called after the module has been loaded and is ready to run.
 	Runtime()
@@ -30,6 +32,8 @@ type Module interface {
 
 // Stream writes output back to fs_cli or the FreeSWITCH API caller.
 // It is only valid synchronously during an ApiFunc call.
+// Output is text-oriented (formatted via C "%s"), so embedded NUL bytes (0x00)
+// truncate the written string.
 type Stream interface {
 	io.Writer
 	// Writef formats and writes a message to the stream.
