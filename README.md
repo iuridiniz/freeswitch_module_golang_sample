@@ -108,8 +108,9 @@ To turn this sample into e.g. `mod_foo`:
 2. **`Makefile`**:
    - Update `MODULE_NAME ?= mod_foo` (this automatically updates the `.so` target, `clean`, and `install`).
 3. **`go.mod`, `mod_hello_world.go`, and `mod_hello_world_test.go`**:
-   - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import path in both `mod_hello_world.go` and `mod_hello_world_test.go` (`"github.com/yourorg/mod_foo/freeswitch"`) so `make test` succeeds.
-   - Optionally rename `mod_hello_world.go` to `mod_foo.go` and replace `helloHandler`/`helloLogHandler`/`helloSessionHandler` with your own `RegisterAPI` handlers.
+   - Rename `mod_hello_world.go` → `mod_foo.go` and `mod_hello_world_test.go` → `mod_foo_test.go`.
+   - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import path in both `mod_foo.go` and `mod_foo_test.go` (`"github.com/yourorg/mod_foo/freeswitch"`) so `make test` succeeds.
+   - Replace `helloModule` and `helloHandler`/`helloLogHandler`/`helloSessionHandler` (and their tests) with your own `Module` and `RegisterAPI` handlers.
    - `.gitignore` already ignores `/*.h`, so the generated `mod_foo.h` from `-buildmode=c-shared` is ignored automatically.
 4. **Build, test, install, and load**:
    ```bash
