@@ -1,8 +1,7 @@
 # freeswitch_module_golang_sample
-Sample module for [FreeSWITCH](https://github.com/signalwire/freeswitch) using golang
+Sample module for [FreeSWITCH](https://github.com/signalwire/freeswitch) using Go (`-buildmode=c-shared`).
 
-
-## tl; dr
+## tl;dr
 
 ```bash
 git clone https://github.com/iuridiniz/freeswitch_module_golang_sample.git mod_hello_world
@@ -11,30 +10,23 @@ make && make install
 
 fs_cli -x 'load mod_hello_world'
 fs_cli -x 'hello my friend'
+fs_cli -x 'hello_log testing levels'
 ```
 
 ## Requirements
 
-Working gcc, golang, make and freeswitch with dev files.
+Working `gcc`, `go` (≥ 1.20), `make`, and FreeSWITCH development headers/libraries.
 
 ## Compiling
-
-Just call `make`
 
 ```bash
 make
 ```
 
-Makefile will use a freeswitch compiled and installed in `/usr/local/freeswitch`, you can change by passing `FREESWITCH_DIR=/path/to/your/freeswitch` to `make`:
+The `Makefile` defaults to `/usr/local/freeswitch`; override `FREESWITCH_DIR` or `GO_BINARY` if needed:
 
 ```bash
-make FREESWITCH_DIR="/opt/freeswitch"
-``` 
-
-Also, this program will try to use `go` tool from your PATH, but you can change this by passing `GO_BINARY=/path/to/your/go` to `make`:
-
-```bash
-make GO_BINARY="/path/to/go"
+make FREESWITCH_DIR="/opt/freeswitch" GO_BINARY="/path/to/go"
 ```
 
 ## Install
@@ -45,103 +37,102 @@ make install
 
 ## Test
 
-On fs_cli, call:
+In `fs_cli`:
 
 ```cli
 freeswitch@localhost> load mod_hello_world
 freeswitch@localhost> hello golang
+freeswitch@localhost> hello_log testing levels
+freeswitch@localhost> hello_session <channel-uuid>
 ```
 
 ## File Descriptions
 
-- **freeswitch/freeswitch.c**: C glue — `SWITCH_MODULE_DEFINITION` and the wrapper functions that call into Go.
-- **freeswitch/freeswitch.h**: Header file for `freeswitch.c`, declaring the C helper functions used by the glue layer.
-- **freeswitch/freeswitch.go**: The only Go file using cgo. Contains all FreeSWITCH↔Go plumbing: the `//export`ed entry points, the `Module` interface, `Register()`, and the `Stream`/`Session`/`Log` wrappers passed to your module.
-- **mod_hello_world.go**: Pure module logic — no cgo. Implements the `freeswitch.Module` interface (`Load`/`Runtime`/`Shutdown`/`ApiHandler`) and registers itself via `freeswitch.Register()`. Edit this file to build your own module.
+- **freeswitch/freeswitch.c**: C glue — `SWITCH_MODULE_DEFINITION`, lifecycle wrappers (`_wrap_load`, `_wrap_shutdown`, `_wrap_runtime`), per-command C trampolines (`_ApiHello`, `_ApiHelloLog`, `_ApiHelloSession`), and thin C shims for C features that cgo cannot call directly (variadic functions like `switch_log_printf`, struct function pointers like `stream->write_function`, and `__FILE__`/`__LINE__` macros like `switch_core_session_locate`). Plain C FreeSWITCH functions can be called directly from Go via `C.<func>`.
+- **freeswitch/freeswitch.h**: Header file for `freeswitch.c`, declaring the C helper shims and `cchar_t` alias used by the glue layer.
+- **freeswitch/freeswitch.go**: The only Go file using cgo. Contains all FreeSWITCH↔Go plumbing: the `//export`ed entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler`), `Module`, `ApiFunc`, `Register()`, `RegisterAPI()`, `Stream`, `Session` (`LocateSession`/`Unlock`), and `Log` (`Debug`/`Info`/`Notice`/`Warning`/`Error`).
+- **mod_hello_world.go**: Pure Go module logic — no cgo. Implements `freeswitch.Module` (`Load`/`Runtime`/`Shutdown`) and registers the sample API handlers (`hello`, `hello_log`, `hello_session`) in `init()`.
+- **Makefile**: Builds `$(MODULE_NAME).so` with `go build -buildmode=c-shared` and provides `clean` and `install`.
 
-## The `hello` API command
+## How API Commands Work (and How to Add/Remove Them)
 
-The command name exposed to `fs_cli` (`hello`) is **not** derived from the module name or
-from anything in Go — it's explicitly hardcoded in `freeswitch/freeswitch.c`:
+FreeSWITCH registers API commands in `freeswitch/freeswitch.c` via `SWITCH_ADD_API`:
 
 ```c
-SWITCH_ADD_API(api_interface, "hello", "Hello API", (_ModuleApiHandler), "hello syntax");
+SWITCH_ADD_API(api_interface, "hello", "Hello API", _ApiHello, "<message>");
+SWITCH_ADD_API(api_interface, "hello_log", "Hello Log API", _ApiHelloLog, "<message>");
+SWITCH_ADD_API(api_interface, "hello_session", "Hello Session Lookup API", _ApiHelloSession, "<uuid>");
 ```
 
-- `"hello"` — the command name (what you type in `fs_cli`, e.g. `hello golang`).
-- `"Hello API"` — the short description shown by `fs_cli -x 'help'` / `fs_cli -x 'show api'`.
-- `(_ModuleApiHandler)` — a fixed C wrapper that forwards every call to your Go module's
-  `ApiHandler(cmd string, session freeswitch.Session, stream freeswitch.Stream)` method
-  (see `mod_hello_world.go`). All API commands registered by this module go through the
-  same Go `ApiHandler`, so if you register more than one, use the `cmd` string it receives
-  to distinguish them.
-- `"hello syntax"` — the syntax string shown in `fs_cli` help output.
+Go cannot register API commands directly because cgo cannot dynamically synthesize C function pointers. Additionally, FreeSWITCH passes **only the argument string** (`cmd`) to `api->function(arg_used, session, stream)` — not the command name itself. Each command therefore uses a one-line `GO_API_TRAMPOLINE` macro in `freeswitch/freeswitch.c` to forward its name to Go's `_ModuleApiHandler`:
 
-To rename or add API commands you must edit `SWITCH_ADD_API` calls (and add more of them)
-directly in `freeswitch/freeswitch.c` — Go cannot currently register API commands on its
-own because cgo can't create C function pointers dynamically, so this is intentionally
-handled in the C glue layer, not in Go.
+```c
+GO_API_TRAMPOLINE(_ApiMyCmd, "my_cmd")
+```
 
-## Renaming this module
+And inside `_wrap_load`:
 
-The name `mod_hello_world` is not just a filename — FreeSWITCH resolves modules by
-looking up a symbol called `<loaded-name>_module_interface` in the `.so` you `load`, and
-that symbol is generated by the `SWITCH_MODULE_DEFINITION(name, ...)` macro in
-`freeswitch/freeswitch.c`. This means **the name passed to `SWITCH_MODULE_DEFINITION`,
-the `.so` filename (without extension), and the name you pass to `load <name>` in
-`fs_cli` must all match exactly**, or FreeSWITCH will fail to find the module's interface
-table when loading it.
+```c
+SWITCH_ADD_API(api_interface, "my_cmd", "My Command", _ApiMyCmd, "<args>");
+```
 
-To rename `mod_hello_world` to e.g. `mod_foo`:
+Then register `"my_cmd"` in Go inside `init()` (in `mod_hello_world.go`):
 
-1. **`freeswitch/freeswitch.c`** — update the module definition to use the new name:
-   ```c
-   SWITCH_MODULE_DEFINITION(mod_foo, _wrap_load, _wrap_shutdown, _wrap_runtime);
-   ```
-2. **`Makefile`** — rename the build target and its references:
-   ```makefile
-   mod_foo.so: $(wildcard *.go *.c *.h freeswitch/*.go freeswitch/*.c freeswitch/*.h) go.mod
-       ...
-       $(GO_BINARY) build -buildmode=c-shared -o $@
+```go
+freeswitch.RegisterAPI("my_cmd", myCmdHandler)
+```
 
-   clean:
-       rm -f mod_foo.so mod_foo.h
-   ```
-3. **`.gitignore`** — update the generated header entry: `mod_foo.h` instead of
-   `mod_hello_world.h`.
-4. **`mod_hello_world.go`** (optional, cosmetic) — you can rename the file itself (e.g. to
-   `mod_foo.go`); Go doesn't require the filename to match the module/package name, but
-   renaming it keeps the project tidy. The `package main` declaration and
-   `example.com/freeswitch_mod_hello_world/freeswitch` import stay the same unless you also
-   change the module path in `go.mod` (optional; only needed if you're detaching this from
-   the sample repo).
-5. Rebuild, install, and load with the **new** name:
+If you add new subdirectories/packages to your Go project, remember to include them in the `Makefile` dependency list (or rebuild with `make clean && make`).
+
+## Turning This Sample Into Your Own Project
+
+The name `mod_hello_world` is not just a filename — FreeSWITCH looks up `<module_name>_module_interface` in the `.so` you `load`, generated by `SWITCH_MODULE_DEFINITION(name, ...)` in `freeswitch/freeswitch.c`. **The name passed to `SWITCH_MODULE_DEFINITION`, `MODULE_NAME` in `Makefile`, and the name passed to `load <name>` in `fs_cli` must all match.**
+
+To turn this sample into e.g. `mod_foo`:
+
+1. **`freeswitch/freeswitch.c`**:
+   - Update `SWITCH_MODULE_DEFINITION(mod_foo, _wrap_load, _wrap_shutdown, _wrap_runtime);` (pass `NULL` instead of `_wrap_runtime` if your module does not need a dedicated runtime thread).
+   - Remove the sample `SWITCH_ADD_API` calls (`hello`, `hello_log`, `hello_session`) and their `_ApiHello*` trampolines, and add your own.
+2. **`Makefile`**:
+   - Update `MODULE_NAME ?= mod_foo` (this automatically updates the `.so` target, `clean`, and `install`).
+3. **`.gitignore`**:
+   - Replace `mod_hello_world.h` with `mod_foo.h`.
+4. **`go.mod` and `mod_hello_world.go`**:
+   - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import in `mod_hello_world.go` (`"github.com/yourorg/mod_foo/freeswitch"`).
+   - Optionally rename `mod_hello_world.go` to `mod_foo.go` and replace `helloHandler`/`helloLogHandler`/`helloSessionHandler` with your own `RegisterAPI` handlers.
+5. **Build, install, and load**:
    ```bash
    make clean && make && make install
    fs_cli -x 'load mod_foo'
-   fs_cli -x 'hello golang'
    ```
-
-Renaming the `hello` API command itself is independent of renaming the module — see
-[The `hello` API command](#the-hello-api-command) above.
 
 ## Known Quirks & Limitations
 
 Because this module is compiled with standard Go (`-buildmode=c-shared`) and loaded into FreeSWITCH via `dlopen()`, it inherits several runtime and cgo constraints:
 
-1. **No `unload` / `reload` (`SWITCH_STATUS_NOUNLOAD`):**
-   Go shared libraries cannot be safely unloaded via `dlclose()` because the Go runtime spawns background threads (`sysmon`, GC, scheduler) and maintains global state without a teardown routine ([golang/go#11100](https://github.com/golang/go/issues/11100)). To prevent crashes, `_ModuleLoad` and `_ModuleShutdown` return `SWITCH_STATUS_NOUNLOAD`. In FreeSWITCH ([`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c)), this increments `module->perm`, so `unload` / `reload` are rejected and **FreeSWITCH must be restarted** to load an updated `.so`.
-2. **`Module.Shutdown()` is not invoked when `NOUNLOAD` is active:**
-   Because `module->perm` is non-zero when `_ModuleLoad` returns `SWITCH_STATUS_NOUNLOAD`, FreeSWITCH's [`switch_loadable_module_shutdown()`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c) skips `do_shutdown()` for the module even when the server exits. Do not rely on `Module.Shutdown()` for critical cleanup while `SWITCH_STATUS_NOUNLOAD` is returned.
-3. **POSIX Signal Handler Interaction:**
-   Before loading modules, FreeSWITCH configures process-wide signals in [`switch.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch.c) and [`switch_core.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_core.c) (e.g. `SIG_IGN` for `SIGINT`/`SIGPIPE`/`SIGALRM`, and custom handlers for `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGILL`, `SIGBUS`). When `dlopen()` initializes the Go runtime, Go installs its own handlers (such as `SIGURG` for asynchronous goroutine preemption, `SIGSEGV`, `SIGPIPE`, etc.) and forwards signals arriving on non-Go threads back to FreeSWITCH's pre-existing handlers. Per Go's [Non-Go programs that call Go code](https://pkg.go.dev/os/signal#hdr-Non_Go_programs_that_call_Go_code) rules:
-   - Do **not** call `os/signal.Notify` for FreeSWITCH-owned signals (`SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGINT`, `SIGPIPE`), or Go will intercept them instead of forwarding them (breaking `SIGTERM` shutdown, `SIGHUP` log rotation, or `SIGPIPE` `SIG_IGN`).
-   - Do **not** modify signal masks (`pthread_sigmask`) of Go-managed threads from C.
-   - Note that Go's `SIGURG` preemption can interrupt non-`SA_RESTART` Linux syscalls (such as `epoll_wait` or `nanosleep`) with `EINTR` if C code does not retry on `EINTR`.
-4. **CGo Pointer & Handle Lifetime Rules:**
-   Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers), C code must never retain Go pointers after a call returns, and Go code must not retain C pointers past their host lifetime. `Stream` (`*C.switch_stream_handle_t`) is only valid synchronously during `ApiHandler` — never capture it in a background goroutine. If you need C to hold a reference to Go state, use [`runtime/cgo.Handle`](https://pkg.go.dev/runtime/cgo#Handle).
-5. **Zero-C-Allocation Strings (`unsafe.StringData`, Go ≥ 1.20):**
-   `Stream.Write` and `Log.Notice` pass NUL-terminated Go string backing pointers directly via [`unsafe.StringData`](https://pkg.go.dev/unsafe#StringData) instead of `C.CString` + `C.free`. This requires Go ≥ 1.20 (as set in `go.mod`) and is only safe because `_stream_write_function` and `_log_on_channel` consume the `char *` synchronously without retaining it.
+### 1. No `unload` / `reload` (`SWITCH_STATUS_NOUNLOAD`)
+
+Go shared libraries cannot be safely unloaded via `dlclose()` because the Go runtime spawns background threads (`sysmon`, GC, scheduler) and maintains global state without a teardown routine ([golang/go#11100](https://github.com/golang/go/issues/11100)). To prevent crashes, `_ModuleLoad` and `_ModuleShutdown` return `SWITCH_STATUS_NOUNLOAD`. In FreeSWITCH ([`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c)), this increments `module->perm`, so `unload` / `reload` are rejected and **FreeSWITCH must be restarted** to load an updated `.so`.
+
+### 2. `Module.Shutdown()` Is Not Invoked When `NOUNLOAD` Is Active
+
+Because `module->perm` is non-zero when `_ModuleLoad` returns `SWITCH_STATUS_NOUNLOAD`, FreeSWITCH's [`switch_loadable_module_shutdown()`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c) skips `do_shutdown()` for the module even when the server exits. Do not rely on `Module.Shutdown()` for critical cleanup while `SWITCH_STATUS_NOUNLOAD` is returned.
+
+### 3. POSIX Signal Handler Interaction
+
+Before loading modules, FreeSWITCH configures process-wide signals in [`switch.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch.c) and [`switch_core.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_core.c) (e.g. `SIG_IGN` for `SIGINT`/`SIGPIPE`/`SIGALRM`, and custom handlers for `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGILL`, `SIGBUS`). When `dlopen()` initializes the Go runtime, Go installs its own handlers (such as `SIGURG` for asynchronous goroutine preemption, `SIGSEGV`, `SIGPIPE`, etc.) and forwards signals arriving on non-Go threads back to FreeSWITCH's pre-existing handlers. Per Go's [Non-Go programs that call Go code](https://pkg.go.dev/os/signal#hdr-Non_Go_programs_that_call_Go_code) rules:
+
+* Do **not** call `os/signal.Notify` for FreeSWITCH-owned signals (`SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGINT`, `SIGPIPE`), or Go will intercept them instead of forwarding them (breaking `SIGTERM` shutdown, `SIGHUP` log rotation, or `SIGPIPE` `SIG_IGN`).
+* Do **not** modify signal masks (`pthread_sigmask`) of Go-managed threads from C.
+* Note that Go's `SIGURG` preemption can interrupt non-`SA_RESTART` Linux syscalls (such as `epoll_wait` or `nanosleep`) with `EINTR` if C code does not retry on `EINTR`.
+
+### 4. CGo Pointer & Handle Lifetime Rules
+
+Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers), C code must never retain Go pointers after a call returns, and Go code must not retain C pointers past their host lifetime. `Stream` (`*C.switch_stream_handle_t`) and borrowed `Session` arguments passed to `RegisterAPI` (`ApiFunc`) handlers are only valid synchronously during that call — never capture them in a background goroutine. Owned sessions from `LocateSession` must be released with `defer sess.Unlock()`. If you need C to hold a reference to Go state, use [`runtime/cgo.Handle`](https://pkg.go.dev/runtime/cgo#Handle).
+
+### 5. Zero-C-Allocation Strings (`unsafe.StringData`, Go ≥ 1.20)
+
+`Stream.Write`, `Log.*` (`logAt`), and `LocateSession` pass NUL-terminated Go string backing pointers directly via [`unsafe.StringData`](https://pkg.go.dev/unsafe#StringData) instead of `C.CString` + `C.free`. This requires Go ≥ 1.20 (as set in `go.mod`) and is only safe because the C shims consume the `const char *` synchronously without retaining it.
 
 ### 6. CGo Call Overhead, Binary Size, and Workload Boundaries
 
@@ -156,6 +147,13 @@ Building with [`-buildmode=c-shared`](https://pkg.go.dev/cmd/go#hdr-Build_modes)
   * Audio mixing, transcoding, DTMF DSP, or any per-packet RTP processing where Go GC pauses or scheduler latency can delay FreeSWITCH media threads and cause jitter or choppy audio
 * **Recommended pattern for media taps & audio streaming:**
   * Keep the `switch_core_media_bug_add` callback in **C** (zero CGo in the 20 ms hot path), copy audio into a C ring buffer or batch larger chunks (e.g. 100–200 ms), and have a background Go goroutine drain the buffer asynchronously — or stream frames from C over a Unix socket / WebSocket / gRPC to an external Go service (which also avoids all `-buildmode=c-shared` lifecycle quirks).
+
+### 7. API Command Registration & Dispatch (FreeSWITCH + CGo Quirk)
+
+* **The quirk:** `SWITCH_ADD_API` requires a static C function pointer ([cmd/cgo](https://pkg.go.dev/cmd/cgo#hdr-C_references_to_Go) cannot synthesize C function pointers dynamically at runtime), **and** FreeSWITCH's [`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c) calls `api->function(arg_used, session, stream)` with **only the arguments** in `cmd` — never the command name itself. A single shared `//export` function therefore cannot tell which top-level command was invoked.
+* **Solutions:**
+  * **Option A — Per-command C trampoline + `RegisterAPI` (used in this sample):** Keep separate top-level commands in `fs_cli` / `show api` (`hello`, `hello_log`, `hello_session`) by declaring a one-line `GO_API_TRAMPOLINE(_ApiMyCmd, "my_cmd")` + `SWITCH_ADD_API` in `freeswitch/freeswitch.c`, and binding it in Go with `freeswitch.RegisterAPI(name, fn)`. `freeswitch/freeswitch.go` never needs to be edited for new commands.
+  * **Option B — Single root command + Go subcommands (zero C edits):** Register only one root command (e.g. `hello`) in `freeswitch/freeswitch.c` and dispatch subcommands in Go (`hello log ...`, `hello session ...`). You give up separate top-level `fs_cli` autocomplete/help entries, but never have to touch C again when adding new commands.
 
 ## Note on TinyGo (Trade-offs & When It Would Make Sense)
 
