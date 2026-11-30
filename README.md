@@ -61,7 +61,7 @@ freeswitch@localhost> hello_session <channel-uuid>
 - **freeswitch/api.go**: Pure-Go shared definitions (`//go:build` independent) — `Module` (`Load() error`, `Runtime()`, `Shutdown()`), `Stream` (embeds `io.Writer` and adds `Writef`), `ApiFunc`, `Log` (`Debug`/`Info`/`Notice`/`Warning`/`Error`), and the thread-safe `Register()` / `RegisterAPI()` registry.
 - **freeswitch/freeswitch.go**: The only Go file using cgo (`//go:build cgo`). Implements the `//export`ed entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler` — all with panic recovery), `cStream`, `*Session` (`LocateSession`, `IsValid`, `Unlock`, `UUID`, `GetVariable`), and FreeSWITCH log output.
 - **freeswitch/stub.go**: Pure-Go stub (`//go:build !cgo`) for `Session`, `LocateSession`, and log output so `CGO_ENABLED=0 go test ./...` and editor tooling work without FreeSWITCH headers.
-- **freeswitch/api_test.go** & **freeswitch/stub_test.go**: Unit tests for `RegisterAPI` validation, nil/zero-value `Session` safety, and stub `Session.Unlock()` idempotency.
+- **freeswitch/api_test.go** & **freeswitch/stub_test.go**: Unit tests for `Register` / `RegisterAPI` validation, nil/zero-value `Session` safety, and stub `Session.Unlock()` idempotency.
 - **mod_hello_world.go**: Pure Go module logic — no cgo. Implements `freeswitch.Module` (`Load() error`/`Runtime()`/`Shutdown()`) and registers the sample API handlers (`hello`, `hello_log`, `hello_session`) in `init()`.
 - **mod_hello_world_test.go**: Unit tests (`//go:build !cgo`) exercising `helloModule` and all sample API handlers.
 - **Makefile**: Builds `$(MODULE_NAME).so` with `go build -buildmode=c-shared`, runs `test` (`CGO_ENABLED=0`), and provides `clean` and `install`.
@@ -107,8 +107,8 @@ To turn this sample into e.g. `mod_foo`:
    - Remove the sample `SWITCH_ADD_API` calls (`hello`, `hello_log`, `hello_session`) and their `_ApiHello*` trampolines, and add your own.
 2. **`Makefile`**:
    - Update `MODULE_NAME ?= mod_foo` (this automatically updates the `.so` target, `clean`, and `install`).
-3. **`go.mod` and `mod_hello_world.go`**:
-   - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import in `mod_hello_world.go` (`"github.com/yourorg/mod_foo/freeswitch"`).
+3. **`go.mod`, `mod_hello_world.go`, and `mod_hello_world_test.go`**:
+   - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import path in both `mod_hello_world.go` and `mod_hello_world_test.go` (`"github.com/yourorg/mod_foo/freeswitch"`) so `make test` succeeds.
    - Optionally rename `mod_hello_world.go` to `mod_foo.go` and replace `helloHandler`/`helloLogHandler`/`helloSessionHandler` with your own `RegisterAPI` handlers.
    - `.gitignore` already ignores `/*.h`, so the generated `mod_foo.h` from `-buildmode=c-shared` is ignored automatically.
 4. **Build, test, install, and load**:
@@ -124,7 +124,7 @@ Because this module is compiled with standard Go (`-buildmode=c-shared`) and loa
 
 ### 1. No `unload` / `reload` (`SWITCH_STATUS_NOUNLOAD`)
 
-Go shared libraries cannot be safely unloaded via `dlclose()` because the Go runtime spawns background threads (`sysmon`, GC, scheduler) and maintains global state without a teardown routine ([golang/go#11100](https://github.com/golang/go/issues/11100)). To prevent crashes, `_ModuleLoad` and `_ModuleShutdown` return `SWITCH_STATUS_NOUNLOAD`. In FreeSWITCH ([`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c)), this increments `module->perm`, so `unload` / `reload` are rejected and **FreeSWITCH must be restarted** to load an updated `.so`.
+Go shared libraries cannot be safely unloaded via `dlclose()` because the Go runtime spawns background threads (`sysmon`, GC, scheduler) and maintains global state without a teardown routine ([golang/go#11100](https://github.com/golang/go/issues/11100)). To prevent crashes, `_ModuleLoad`, `_wrap_load`, and `_ModuleShutdown` return `SWITCH_STATUS_NOUNLOAD` — even if `Module.Load()` returns an error or panics (in which case `_wrap_load` logs the error, skips `SWITCH_ADD_API` registration, and still returns `SWITCH_STATUS_NOUNLOAD` so FreeSWITCH never calls `dlclose()`). In FreeSWITCH ([`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c)), this increments `module->perm`, so `unload` / `reload` are rejected and **FreeSWITCH must be restarted** to load an updated `.so`.
 
 ### 2. `Module.Shutdown()` Is Not Invoked When `NOUNLOAD` Is Active
 
@@ -148,7 +148,7 @@ Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_point
 
 ### 6. Panic Recovery Across the C↔Go Boundary
 
-An unrecovered Go panic crossing back into C via `//export` aborts the entire FreeSWITCH process. All four `//export` entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler`) recover panics, log the panic value and `debug.Stack()` via `Log.Error`, and return a safe FreeSWITCH status (`SWITCH_STATUS_GENERR` for `_ModuleLoad`, `SWITCH_STATUS_TERM` for `_ModuleRuntime`, `SWITCH_STATUS_NOUNLOAD` for `_ModuleShutdown`, and `SWITCH_STATUS_FALSE` with `-ERR internal error` on the stream for `_ModuleApiHandler`). Likewise, returning a non-nil `error` from `Module.Load()` logs the error and returns `SWITCH_STATUS_GENERR`.
+An unrecovered Go panic crossing back into C via `//export` aborts the entire FreeSWITCH process. All four `//export` entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler`) recover panics, log the panic value and `debug.Stack()` via `Log.Error`, and return a safe FreeSWITCH status (`SWITCH_STATUS_GENERR` for `_ModuleLoad`, `SWITCH_STATUS_TERM` for `_ModuleRuntime`, `SWITCH_STATUS_NOUNLOAD` for `_ModuleShutdown`, and `SWITCH_STATUS_FALSE` with `-ERR internal error` on the stream for `_ModuleApiHandler`). Likewise, returning a non-nil `error` from `Module.Load()` logs the error and returns `SWITCH_STATUS_GENERR` from `_ModuleLoad`, which `_wrap_load` in `freeswitch/freeswitch.c` intercepts to skip `SWITCH_ADD_API` registration and return `SWITCH_STATUS_NOUNLOAD` instead of triggering `dlclose()`.
 
 ### 7. CGo Call Overhead, Binary Size, and Workload Boundaries
 
