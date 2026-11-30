@@ -37,6 +37,14 @@ make install
 
 ## Test
 
+Run pure-Go unit tests (no FreeSWITCH headers required):
+
+```bash
+make test
+```
+
+(`make test` runs `CGO_ENABLED=0 go test -v ./...` against `freeswitch/stub.go`.)
+
 In `fs_cli`:
 
 ```cli
@@ -48,11 +56,15 @@ freeswitch@localhost> hello_session <channel-uuid>
 
 ## File Descriptions
 
-- **freeswitch/freeswitch.c**: C glue — `SWITCH_MODULE_DEFINITION`, lifecycle wrappers (`_wrap_load`, `_wrap_shutdown`, `_wrap_runtime`), per-command C trampolines (`_ApiHello`, `_ApiHelloLog`, `_ApiHelloSession`), and thin C shims for C features that cgo cannot call directly (variadic functions like `switch_log_printf`, struct function pointers like `stream->write_function`, and `__FILE__`/`__LINE__` macros like `switch_core_session_locate`). Plain C FreeSWITCH functions can be called directly from Go via `C.<func>`.
+- **freeswitch/freeswitch.c**: C glue — `SWITCH_MODULE_DEFINITION`, lifecycle wrappers (`_wrap_load`, `_wrap_shutdown`, `_wrap_runtime`), per-command C trampolines (`_ApiHello`, `_ApiHelloLog`, `_ApiHelloSession`), and thin C shims for C features that cgo cannot call directly (variadic functions like `switch_log_printf`, struct function pointers like `stream->write_function`, and macros like `switch_core_session_locate` and `switch_channel_get_variable`). Plain C FreeSWITCH functions can be called directly from Go via `C.<func>`.
 - **freeswitch/freeswitch.h**: Header file for `freeswitch.c`, declaring the C helper shims and `cchar_t` alias used by the glue layer.
-- **freeswitch/freeswitch.go**: The only Go file using cgo. Contains all FreeSWITCH↔Go plumbing: the `//export`ed entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler`), `Module`, `ApiFunc`, `Register()`, `RegisterAPI()`, `Stream`, `Session` (`LocateSession`/`Unlock`), and `Log` (`Debug`/`Info`/`Notice`/`Warning`/`Error`).
-- **mod_hello_world.go**: Pure Go module logic — no cgo. Implements `freeswitch.Module` (`Load`/`Runtime`/`Shutdown`) and registers the sample API handlers (`hello`, `hello_log`, `hello_session`) in `init()`.
-- **Makefile**: Builds `$(MODULE_NAME).so` with `go build -buildmode=c-shared` and provides `clean` and `install`.
+- **freeswitch/api.go**: Pure-Go shared definitions (`//go:build` independent) — `Module` (`Load() error`, `Runtime()`, `Shutdown()`), `Stream` (embeds `io.Writer` and adds `Writef`), `ApiFunc`, `Log` (`Debug`/`Info`/`Notice`/`Warning`/`Error`), and the thread-safe `Register()` / `RegisterAPI()` registry.
+- **freeswitch/freeswitch.go**: The only Go file using cgo (`//go:build cgo`). Implements the `//export`ed entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler` — all with panic recovery), `cStream`, `*Session` (`LocateSession`, `IsValid`, `Unlock`, `UUID`, `GetVariable`), and FreeSWITCH log output.
+- **freeswitch/stub.go**: Pure-Go stub (`//go:build !cgo`) for `Session`, `LocateSession`, and log output so `CGO_ENABLED=0 go test ./...` and editor tooling work without FreeSWITCH headers.
+- **freeswitch/api_test.go** & **freeswitch/stub_test.go**: Unit tests for `RegisterAPI` validation, nil/zero-value `Session` safety, and stub `Session.Unlock()` idempotency.
+- **mod_hello_world.go**: Pure Go module logic — no cgo. Implements `freeswitch.Module` (`Load() error`/`Runtime()`/`Shutdown()`) and registers the sample API handlers (`hello`, `hello_log`, `hello_session`) in `init()`.
+- **mod_hello_world_test.go**: Unit tests (`//go:build !cgo`) exercising `helloModule` and all sample API handlers.
+- **Makefile**: Builds `$(MODULE_NAME).so` with `go build -buildmode=c-shared`, runs `test` (`CGO_ENABLED=0`), and provides `clean` and `install`.
 
 ## How API Commands Work (and How to Add/Remove Them)
 
@@ -95,13 +107,13 @@ To turn this sample into e.g. `mod_foo`:
    - Remove the sample `SWITCH_ADD_API` calls (`hello`, `hello_log`, `hello_session`) and their `_ApiHello*` trampolines, and add your own.
 2. **`Makefile`**:
    - Update `MODULE_NAME ?= mod_foo` (this automatically updates the `.so` target, `clean`, and `install`).
-3. **`.gitignore`**:
-   - Replace `mod_hello_world.h` with `mod_foo.h`.
-4. **`go.mod` and `mod_hello_world.go`**:
+3. **`go.mod` and `mod_hello_world.go`**:
    - Update the module path in `go.mod` (e.g. `module github.com/yourorg/mod_foo`) and update the import in `mod_hello_world.go` (`"github.com/yourorg/mod_foo/freeswitch"`).
    - Optionally rename `mod_hello_world.go` to `mod_foo.go` and replace `helloHandler`/`helloLogHandler`/`helloSessionHandler` with your own `RegisterAPI` handlers.
-5. **Build, install, and load**:
+   - `.gitignore` already ignores `/*.h`, so the generated `mod_foo.h` from `-buildmode=c-shared` is ignored automatically.
+4. **Build, test, install, and load**:
    ```bash
+   make test
    make clean && make && make install
    fs_cli -x 'load mod_foo'
    ```
@@ -128,13 +140,17 @@ Before loading modules, FreeSWITCH configures process-wide signals in [`switch.c
 
 ### 4. CGo Pointer & Handle Lifetime Rules
 
-Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers), C code must never retain Go pointers after a call returns, and Go code must not retain C pointers past their host lifetime. `Stream` (`*C.switch_stream_handle_t`) and borrowed `Session` arguments passed to `RegisterAPI` (`ApiFunc`) handlers are only valid synchronously during that call — never capture them in a background goroutine. Owned sessions from `LocateSession` must be released with `defer sess.Unlock()`. If you need C to hold a reference to Go state, use [`runtime/cgo.Handle`](https://pkg.go.dev/runtime/cgo#Handle).
+Per [cmd/cgo pointer-passing rules](https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers), C code must never retain Go pointers after a call returns, and Go code must not retain C pointers past their host lifetime. `Stream` (`io.Writer` + `Writef` over `*C.switch_stream_handle_t`) and borrowed `*freeswitch.Session` arguments passed to `RegisterAPI` (`ApiFunc`) handlers are only valid synchronously during that call — never capture them in a background goroutine. Owned `*freeswitch.Session` values from `LocateSession` must be released with `defer sess.Unlock()` (which is nil-safe, idempotent, and a no-op for borrowed sessions). Use `sess.IsValid()`, `sess.UUID()`, and `sess.GetVariable(name)` to inspect a session safely. If you need C to hold a reference to Go state, use [`runtime/cgo.Handle`](https://pkg.go.dev/runtime/cgo#Handle).
 
 ### 5. Zero-C-Allocation Strings (`unsafe.StringData`, Go ≥ 1.20)
 
-`Stream.Write`, `Log.*` (`logAt`), and `LocateSession` pass NUL-terminated Go string backing pointers directly via [`unsafe.StringData`](https://pkg.go.dev/unsafe#StringData) instead of `C.CString` + `C.free`. This requires Go ≥ 1.20 (as set in `go.mod`) and is only safe because the C shims consume the `const char *` synchronously without retaining it.
+`cStream.Write`/`Writef`, `Log.*` (`logOutput`), `LocateSession`, and `Session.GetVariable` pass NUL-terminated Go string backing pointers directly via [`unsafe.StringData`](https://pkg.go.dev/unsafe#StringData) instead of `C.CString` + `C.free`. This requires Go ≥ 1.20 (as set in `go.mod`) and is only safe because the C shims consume the `const char *` synchronously without retaining it.
 
-### 6. CGo Call Overhead, Binary Size, and Workload Boundaries
+### 6. Panic Recovery Across the C↔Go Boundary
+
+An unrecovered Go panic crossing back into C via `//export` aborts the entire FreeSWITCH process. All four `//export` entry points (`_ModuleLoad`, `_ModuleRuntime`, `_ModuleShutdown`, `_ModuleApiHandler`) recover panics, log the panic value and `debug.Stack()` via `Log.Error`, and return a safe FreeSWITCH status (`SWITCH_STATUS_GENERR` for `_ModuleLoad`, `SWITCH_STATUS_TERM` for `_ModuleRuntime`, `SWITCH_STATUS_NOUNLOAD` for `_ModuleShutdown`, and `SWITCH_STATUS_FALSE` with `-ERR internal error` on the stream for `_ModuleApiHandler`). Likewise, returning a non-nil `error` from `Module.Load()` logs the error and returns `SWITCH_STATUS_GENERR`.
+
+### 7. CGo Call Overhead, Binary Size, and Workload Boundaries
 
 Building with [`-buildmode=c-shared`](https://pkg.go.dev/cmd/go#hdr-Build_modes) embeds the full Go runtime (~2.6 MB+ for this sample) and every C ↔ Go boundary crossing incurs [cgo](https://pkg.go.dev/cmd/cgo) stack-switching and scheduler synchronization overhead.
 
@@ -148,7 +164,7 @@ Building with [`-buildmode=c-shared`](https://pkg.go.dev/cmd/go#hdr-Build_modes)
 * **Recommended pattern for media taps & audio streaming:**
   * Keep the `switch_core_media_bug_add` callback in **C** (zero CGo in the 20 ms hot path), copy audio into a C ring buffer or batch larger chunks (e.g. 100–200 ms), and have a background Go goroutine drain the buffer asynchronously — or stream frames from C over a Unix socket / WebSocket / gRPC to an external Go service (which also avoids all `-buildmode=c-shared` lifecycle quirks).
 
-### 7. API Command Registration & Dispatch (FreeSWITCH + CGo Quirk)
+### 8. API Command Registration & Dispatch (FreeSWITCH + CGo Quirk)
 
 * **The quirk:** `SWITCH_ADD_API` requires a static C function pointer ([cmd/cgo](https://pkg.go.dev/cmd/cgo#hdr-C_references_to_Go) cannot synthesize C function pointers dynamically at runtime), **and** FreeSWITCH's [`switch_loadable_module.c`](https://github.com/signalwire/freeswitch/blob/master/src/switch_loadable_module.c) calls `api->function(arg_used, session, stream)` with **only the arguments** in `cmd` — never the command name itself. A single shared `//export` function therefore cannot tell which top-level command was invoked.
 * **Solutions:**
